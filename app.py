@@ -1,12 +1,13 @@
-import os
-from datetime import datetime
 import pandas as pd
 import streamlit as st
-st.image("logo1.jpg")
+
+# set_page_config phải là lệnh Streamlit đầu tiên
 st.set_page_config(page_title="Order Nhà Hàng", layout="wide")
 
-# Đường dẫn file dữ liệu dùng chung trên máy chủ
-CSV_FILE = "history.csv"
+from db import load_history, save_bill  # noqa: E402
+import chatbot  # noqa: E402
+
+st.image("logo1.jpg")
 
 # Thực đơn cố định của nhà hàng Mr. Bình
 menu = {
@@ -37,24 +38,24 @@ menu = {
 if "order_dict" not in st.session_state:
     st.session_state.order_dict = {}
 
-# Tự động tải dữ liệu lịch sử cũ từ file CSV lên hệ thống khi khởi động ứng dụng
-if "history" not in st.session_state:
-    if os.path.exists(CSV_FILE):
-        try:
-            # Đọc file CSV lưu trữ chung
-            df_loaded = pd.read_csv(CSV_FILE)
-            # Chuyển đổi ngược lại thành danh sách dict để duy trì tính nhất quán của code
-            st.session_state.history = df_loaded.to_dict(orient="records")
-        except Exception:
-            st.session_state.history = []
-    else:
-        st.session_state.history = []
-
 if "admin_logged_in" not in st.session_state:
     st.session_state.admin_logged_in = False
 
 # Thanh điều hướng dạng RADIO hiển thị trực diện ngay trên Sidebar
-page = st.sidebar.radio("📋 Chọn trang hệ thống", ["🍽️ Order", "🔑 Admin"])
+page = st.sidebar.radio(
+    "📋 Chọn trang hệ thống", ["🍽️ Order", "🤖 Trợ lý AI", "🔑 Admin"]
+)
+
+
+def read_history() -> pd.DataFrame:
+    """Đọc lịch sử từ Supabase, báo lỗi dễ hiểu nếu chưa cấu hình."""
+    try:
+        return load_history()
+    except Exception as e:
+        st.error(f"Không đọc được dữ liệu từ Supabase: {e}")
+        return pd.DataFrame()
+
+
 
 if page == "🍽️ Order":
     st.title("🍽️ Hệ thống Order Nhà Hàng_Dr Bình")
@@ -116,34 +117,17 @@ if page == "🍽️ Order":
 
             with col_btn1:
                 if st.button("💳 Thanh toán"):
-                    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-
-                    # Ghi nhận các món vào danh sách lịch sử
-                    for row in st.session_state.order_dict.values():
-                        st.session_state.history.append(
-                            {
-                                "Thời gian": now_str,
-                                "Bàn": row["Bàn"],
-                                "Tên món": row["Tên món"],
-                                "Số lượng": row["Số lượng"],
-                                "Thành tiền": row["Thành tiền"],
-                            }
-                        )
-
-                    # ĐỒNG BỘ: Lưu dữ liệu mới xuống tệp tin CSV dùng chung
+                    # Lưu bill lên Supabase; chỉ xóa giỏ khi lưu thành công
                     try:
-                        df_history = pd.DataFrame(st.session_state.history)
-                        df_history.to_csv(
-                            CSV_FILE, index=False, encoding="utf-8-sig"
-                        )
+                        save_bill(list(st.session_state.order_dict.values()))
                     except Exception as e:
-                        st.error(f"Lỗi ghi dữ liệu xuống máy chủ: {e}")
-
-                    st.success(
-                        "Thanh toán thành công! Dữ liệu đã được lưu trữ vĩnh viễn."
-                    )
-                    st.session_state.order_dict = {}
-                    st.rerun()
+                        st.error(
+                            f"Lỗi lưu dữ liệu lên Supabase, giỏ hàng vẫn được giữ: {e}"
+                        )
+                    else:
+                        st.session_state.order_dict = {}
+                        st.toast("Thanh toán thành công! Đã lưu lên Supabase.", icon="✅")
+                        st.rerun()
 
             with col_btn2:
                 if st.button("🗑️ Xóa toàn bộ giỏ"):
@@ -153,6 +137,16 @@ if page == "🍽️ Order":
             st.info(
                 "Giỏ hàng đang trống. Hãy chọn món ăn/đồ uống bên trái để lên đơn."
             )
+elif page == "🤖 Trợ lý AI":
+    st.title("🤖 Trợ lý gọi món")
+    st.caption("Hỏi về món ăn, giá, gợi ý combo theo số người hoặc ngân sách.")
+    chatbot.chat_ui(
+        key="customer",
+        system_prompt=chatbot.customer_prompt(menu),
+        greeting="Xin chào! Bạn đi mấy người và muốn ăn khoảng bao nhiêu tiền? Mình gợi ý món cho nhé 😊",
+        placeholder="Ví dụ: 4 người, ngân sách 1 triệu thì nên gọi gì?",
+    )
+
 elif page == "🔑 Admin":
     st.title("🔑 Trang Quản Trị & Phân Tích Doanh Thu")
 
@@ -162,7 +156,8 @@ elif page == "🔑 Admin":
             login_submitted = st.form_submit_button("🔑 Đăng nhập")
 
             if login_submitted:
-                if password == "123456":
+                admin_pw = st.secrets.get("ADMIN_PASSWORD")
+                if admin_pw and password == admin_pw:
                     st.session_state.admin_logged_in = True
                     st.success("Đăng nhập thành công!")
                     st.rerun()
@@ -181,13 +176,19 @@ elif page == "🔑 Admin":
         if st.button("🔒 Đăng xuất"):
             st.session_state.admin_logged_in = False
             st.rerun()
+        if st.button("🔄 Tải lại dữ liệu"):
+            load_history.clear()
+            st.rerun()
+
+    df_all = read_history()
 
     # Phân tách trang quản trị thành các tab rõ ràng
-    tab1, tab2, tab3 = st.tabs(
+    tab1, tab2, tab3, tab4 = st.tabs(
         [
             "📋 Danh sách thực đơn",
             "💰 Doanh thu & Nhật ký giao dịch",
             "📊 Thống kê & Phân tích bán hàng REAL-TIME",
+            "🤖 Hỏi AI về doanh thu",
         ]
     )
 
@@ -202,19 +203,12 @@ elif page == "🔑 Admin":
         df_menu = pd.DataFrame(
             data, columns=["Phân loại", "Tên món", "Đơn giá (VNĐ)"]
         )
-        st.dataframe(df_menu, use_container_width=True, hide_index=True)
+        st.dataframe(df_menu, width="stretch", hide_index=True)
 
     with tab2:
         st.subheader("Doanh thu & Hóa đơn thực tế từ khách gọi")
 
-        # Cập nhật đọc trực tiếp từ tệp tin CSV để đảm bảo chính xác đồng bộ
-        if os.path.exists(CSV_FILE):
-            try:
-                df_history = pd.read_csv(CSV_FILE)
-            except Exception:
-                df_history = pd.DataFrame()
-        else:
-            df_history = pd.DataFrame()
+        df_history = df_all.copy()
 
         if not df_history.empty:
             tong_doanh_thu = df_history["Thành tiền"].sum()
@@ -224,7 +218,7 @@ elif page == "🔑 Admin":
                 "Tổng doanh thu tích lũy (Real-time)", f"{tong_doanh_thu:,.0f} VNĐ"
             )
             col_met2.metric(
-                "Số lượng món đã phục vụ", f"{df_history['Số lượng'].sum()} phần"
+                "Số lượng món đã phục vụ", f"{int(df_history['Số lượng'].sum())} phần"
             )
 
             st.markdown("---")
@@ -248,15 +242,16 @@ df_history.groupby("Ngày")["Thành tiền"].sum().reset_index()
                     df_daily_revenue.style.format(
                         {"Doanh thu (VNĐ)": "{:,.0f} VNĐ"}
                     ),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
             st.markdown("---")
             st.subheader("Chi tiết lịch sử thanh toán thực tế")
             st.dataframe(
-                df_history[["Thời gian", "Bàn", "Tên món", "Số lượng", "Thành tiền"]],
-                use_container_width=True,
+                df_history[["Thời gian", "Bàn", "Tên món", "Đơn giá", "Số lượng", "Thành tiền"]]
+                .sort_values("Thời gian", ascending=False),
+                width="stretch",
                 hide_index=True,
             )
         else:
@@ -267,14 +262,7 @@ df_history.groupby("Ngày")["Thành tiền"].sum().reset_index()
     with tab3:
         st.subheader("📊 Phân tích số liệu và Khung giờ vàng")
 
-        # Cập nhật đọc trực tiếp từ tệp tin CSV
-        if os.path.exists(CSV_FILE):
-            try:
-                df_anal = pd.read_csv(CSV_FILE)
-            except Exception:
-                df_anal = pd.DataFrame()
-        else:
-            df_anal = pd.DataFrame()
+        df_anal = df_all.copy()
 
         if not df_anal.empty:
             df_anal["Thời gian"] = pd.to_datetime(df_anal["Thời gian"])
@@ -299,12 +287,12 @@ df_history.groupby("Ngày")["Thành tiền"].sum().reset_index()
             col_kpi1, col_kpi2, col_kpi3 = st.columns(3)
             with col_kpi1:
                 st.info("🏆 MÓN BÁN CHẠY NHẤT")
-                st.metric(label=best_seller, value=f"{best_seller_qty} phần")
+                st.metric(label=best_seller, value=f"{int(best_seller_qty)} phần")
             with col_kpi2:
                 st.warning("⚡ KHUNG GIỜ VÀNG (Đông khách nhất)")
                 st.metric(
                     label=f"Khung giờ: {best_hour:02d}:00 - {(best_hour+1):02d}:00",
-value=f"{best_hour_qty} phần",
+value=f"{int(best_hour_qty)} phần",
                 )
             with col_kpi3:
                 st.success("📅 THÁNG DOANH THU ĐỈNH ĐIỂM")
@@ -334,7 +322,7 @@ value=f"{best_hour_qty} phần",
                 st.write("**Số liệu doanh thu thực tế từng món:**")
                 st.dataframe(
                     summary_mon.style.format({"Doanh_thu": "{:,.0f} VNĐ"}),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
 
@@ -363,13 +351,13 @@ value=f"{best_hour_qty} phần",
             with col_info2:
                 st.write("**Thời điểm bán chạy nhất trong ngày:**")
                 st.markdown(
-                    f"👉 Khung giờ đắt khách nhất hiện tại dựa trên hóa đơn thực tế là từ **{best_hour:02d}:00 - {(best_hour+1):02d}:00** với tổng cộng **{best_hour_qty} phần** được thanh toán."
+                    f"👉 Khung giờ đắt khách nhất hiện tại dựa trên hóa đơn thực tế là từ **{best_hour:02d}:00 - {(best_hour+1):02d}:00** với tổng cộng **{int(best_hour_qty)} phần** được thanh toán."
                 )
                 st.dataframe(
                     summary_gio[summary_gio["Số_lượng_món"] > 0].style.format(
                         {"Doanh_thu": "{:,.0f} VNĐ"}
                     ),
-                    use_container_width=True,
+                    width="stretch",
 hide_index=True,
                 )
 
@@ -398,10 +386,22 @@ hide_index=True,
                     summary_thang[
                         ["Tháng-Năm", "Số_lượng_bán", "Doanh_thu"]
                     ].style.format({"Doanh_thu": "{:,.0f} VNĐ"}),
-                    use_container_width=True,
+                    width="stretch",
                     hide_index=True,
                 )
         else:
             st.info(
                 "Chưa có dữ liệu giao dịch để thống kê. Hãy tiến hành thanh toán một vài đơn hàng trước."
             )
+
+    with tab4:
+        st.subheader("🤖 Hỏi AI về doanh thu")
+        st.caption(
+            "AI chỉ nhận số liệu tổng hợp (theo món, ngày, tháng, bàn, giờ), không nhận thông tin khách."
+        )
+        chatbot.chat_ui(
+            key="admin",
+            system_prompt=chatbot.admin_prompt(df_all),
+            greeting="Chào anh/chị! Hỏi mình về món bán chạy, doanh thu theo ngày/tháng/bàn, hoặc xin gợi ý kinh doanh nhé.",
+            placeholder="Ví dụ: Tháng này món nào bán chạy nhất?",
+        )
