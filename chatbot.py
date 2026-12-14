@@ -8,9 +8,10 @@ try:
 except ImportError:  # chưa cài google-genai
     genai = None
 
-# Model có thể đổi trong Secrets (GEMINI_MODEL). "gemini-flash-latest" luôn trỏ tới bản Flash mới nhất.
-DEFAULT_MODEL = "gemini-flash-latest"
-FALLBACK_MODEL = "gemini-2.5-flash"
+# Model có thể đổi trong Secrets (GEMINI_MODEL).
+# Google hay ngừng model cũ, nên nếu model bị báo 404 thì thử lần lượt các model dự phòng.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
+FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest"]
 MAX_TURNS = 10  # chỉ gửi 10 lượt hỏi đáp gần nhất cho đỡ tốn hạn mức
 
 
@@ -36,24 +37,29 @@ def _ask(system_prompt: str, history: list[dict]) -> str:
         for m in history[-MAX_TURNS * 2 :]
     ]
     config = types.GenerateContentConfig(system_instruction=system_prompt, temperature=0.4)
-    model = st.secrets.get("GEMINI_MODEL", DEFAULT_MODEL)
-    try:
-        res = client.models.generate_content(model=model, contents=contents, config=config)
-    except Exception as e:
-        # Tên model không tồn tại thì thử model dự phòng
-        if "404" in str(e) and model != FALLBACK_MODEL:
-            res = client.models.generate_content(
-                model=FALLBACK_MODEL, contents=contents, config=config
-            )
-        else:
+    first = st.secrets.get("GEMINI_MODEL", DEFAULT_MODEL)
+    models = [first] + [m for m in [DEFAULT_MODEL, *FALLBACK_MODELS] if m != first]
+    last_err = None
+    for model in models:
+        try:
+            res = client.models.generate_content(model=model, contents=contents, config=config)
+            return (res.text or "").strip() or "Xin lỗi, mình chưa trả lời được câu này."
+        except Exception as e:
+            # Model bị ngừng hoặc không tồn tại (404) thì thử model tiếp theo
+            if "404" in str(e) or "NOT_FOUND" in str(e):
+                last_err = e
+                continue
             raise
-    return (res.text or "").strip() or "Xin lỗi, mình chưa trả lời được câu này."
+    raise last_err
 
 
 def _friendly_error(e: Exception) -> str:
     msg = str(e)
     if "429" in msg or "RESOURCE_EXHAUSTED" in msg:
         return "⏳ Đã hết lượt hỏi miễn phí trong lúc này. Vui lòng đợi khoảng 1 phút rồi hỏi lại."
+    if "404" in msg or "NOT_FOUND" in msg:
+        return ("🔧 Model Gemini đang dùng đã bị Google ngừng. Admin thêm dòng "
+                'GEMINI_MODEL = "tên-model-mới" vào Secrets (xem tên model trong thông báo lỗi của Google).')
     if "API key" in msg or "API_KEY" in msg or "403" in msg or "401" in msg:
         return "🔑 API key Gemini không hợp lệ. Admin kiểm tra lại GEMINI_API_KEY trong Secrets."
     return f"⚠️ Trợ lý AI đang gặp lỗi: {msg[:200]}"
