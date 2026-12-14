@@ -4,7 +4,7 @@ import streamlit as st
 # set_page_config phải là lệnh Streamlit đầu tiên
 st.set_page_config(page_title="Order Nhà Hàng", layout="wide")
 
-from db import load_history, save_bill  # noqa: E402
+from db import load_history, now_vn, save_bill  # noqa: E402
 import chatbot  # noqa: E402
 
 st.image("logo1.jpg")
@@ -73,6 +73,7 @@ if page == "🍽️ Order":
         quantity = st.number_input("Số lượng:", min_value=1, step=1, value=1)
 
         if st.button("Thêm vào giỏ"):
+            st.session_state.pop("last_bill", None)
             price = menu[category][item]
 
             if item in st.session_state.order_dict:
@@ -94,6 +95,15 @@ if page == "🍽️ Order":
 
     with col2:
         st.subheader("Giỏ hàng hiện tại")
+
+        # Xác nhận bill vừa thanh toán (ở lại đến khi thêm món mới)
+        bill = st.session_state.get("last_bill")
+        if bill and not st.session_state.order_dict:
+            st.success(
+                f"✅ **Thanh toán thành công – đã lưu lên Supabase**\n\n"
+                f"{bill['ban']} · {bill['so_mon']} phần · "
+                f"**{bill['tong']:,.0f} VNĐ** · lúc {bill['gio']}"
+            )
 
         if st.session_state.order_dict:
             df = pd.DataFrame.from_dict(
@@ -125,8 +135,14 @@ if page == "🍽️ Order":
                             f"Lỗi lưu dữ liệu lên Supabase, giỏ hàng vẫn được giữ: {e}"
                         )
                     else:
+                        # Ghi lại thông tin bill để hiện xác nhận sau khi trang tải lại
+                        st.session_state.last_bill = {
+                            "ban": ", ".join(sorted(set(df["Bàn"]))),
+                            "so_mon": int(df["Số lượng"].sum()),
+                            "tong": tong_thanh_toan,
+                            "gio": now_vn().strftime("%H:%M:%S %d/%m/%Y"),
+                        }
                         st.session_state.order_dict = {}
-                        st.toast("Thanh toán thành công! Đã lưu lên Supabase.", icon="✅")
                         st.rerun()
 
             with col_btn2:
